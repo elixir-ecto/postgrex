@@ -61,6 +61,14 @@ defmodule Postgrex.SCRAM do
     {:ok, server_s} = Base.decode64(server[?s])
     server_i = String.to_integer(server[?i])
 
+    if server_i < 1 do
+      {:error, %Postgrex.Error{message: "malformed SCRAM message (invalid iteration count)"}}
+    else
+      {:ok, do_client_final(server, server_s, server_i, gs2_header, cbind_data, opts)}
+    end
+  end
+
+  defp do_client_final(server, server_s, server_i, gs2_header, cbind_data, opts) do
     # Create and cache client and server keys if they don't already exist
     pass = Keyword.fetch!(opts, :password)
     cache_key = create_cache_key(pass, server_s, server_i)
@@ -165,28 +173,7 @@ defmodule Postgrex.SCRAM do
   end
 
   defp hash_password(secret, salt, iterations) do
-    hash_password(secret, salt, iterations, 1, [], 0)
-  end
-
-  defp hash_password(_secret, _salt, _iterations, _block_index, acc, length)
-       when length >= @hash_length do
-    acc
-    |> IO.iodata_to_binary()
-    |> binary_part(0, @hash_length)
-  end
-
-  defp hash_password(secret, salt, iterations, block_index, acc, length) do
-    initial = hmac(:sha256, secret, <<salt::binary, block_index::integer-size(32)>>)
-    block = iterate(secret, iterations - 1, initial, initial)
-    length = byte_size(block) + length
-    hash_password(secret, salt, iterations, block_index + 1, [acc | block], length)
-  end
-
-  defp iterate(_secret, 0, _prev, acc), do: acc
-
-  defp iterate(secret, iteration, prev, acc) do
-    next = hmac(:sha256, secret, prev)
-    iterate(secret, iteration - 1, next, :crypto.exor(next, acc))
+    :crypto.pbkdf2_hmac(:sha256, IO.iodata_to_binary(secret), salt, iterations, @hash_length)
   end
 
   # :crypto.mac/4 was added in OTP-22.1, and :crypto.hmac/3 removed in OTP-24.
