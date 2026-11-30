@@ -1972,6 +1972,20 @@ defmodule QueryTest do
     assert [[42]] = query("SELECT 42", [])
   end
 
+  test "connection works after failure in syncing state", context do
+    assert [[connection_id]] = query("SELECT pg_backend_pid()", [])
+
+    assert %Postgrex.Error{postgres: %{code: :unique_violation}} =
+             query("insert into deferred_uniques values (1), (1);", [])
+
+    assert %Postgrex.Error{postgres: %{code: :unique_violation}} =
+             query("insert into deferred_uniques values (1), (1);", [],
+               cache_statement: "deferred_uniques"
+             )
+
+    assert [[^connection_id]] = query("SELECT pg_backend_pid()", [])
+  end
+
   test "connection works after failure during transaction", context do
     assert :ok = query("BEGIN", [])
 
