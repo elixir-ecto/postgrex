@@ -1965,6 +1965,9 @@ defmodule Postgrex.Protocol do
          :ok <- msg_send(s, msgs, buffer) do
       reload_closed(s, status, query, oids, buffer)
     else
+      {:error, %Postgrex.Error{} = err, s, buffer} ->
+        error_ready(s, status, err, buffer)
+
       {:disconnect, _err, _s} = disconnect ->
         disconnect
     end
@@ -1975,6 +1978,9 @@ defmodule Postgrex.Protocol do
          {:ok, %{buffer: buffer} = s} <- recv_ready(s, status, buffer) do
       reload_spawn(%{s | buffer: nil}, status, query, oids, buffer)
     else
+      {:error, %Postgrex.Error{} = err, s, buffer} ->
+        error_ready(s, status, err, buffer)
+
       {:disconnect, _err, _s} = disconnect ->
         disconnect
     end
@@ -3005,6 +3011,9 @@ defmodule Postgrex.Protocol do
       %{connection_id: connection_id} = s
       {:ok, %Postgrex.Result{command: :close, connection_id: connection_id}, s}
     else
+      {:error, %Postgrex.Error{} = err, s, buffer} ->
+        error_ready(s, status, err, buffer)
+
       {:disconnect, _err, _s} = disconnect ->
         disconnect
     end
@@ -3020,6 +3029,9 @@ defmodule Postgrex.Protocol do
       %{connection_id: connection_id} = s
       {:ok, %Postgrex.Result{command: :close, connection_id: connection_id}, s}
     else
+      {:error, %Postgrex.Error{} = err, s, buffer} ->
+        error_ready(s, status, err, buffer)
+
       {:disconnect, _err, _s} = disconnect ->
         disconnect
     end
@@ -3138,8 +3150,7 @@ defmodule Postgrex.Protocol do
         {:ok, %{s | postgres: postgres, buffer: buffer}}
 
       {:ok, msg_error(fields: fields), buffer} ->
-        err = Postgrex.Error.exception(postgres: fields)
-        {:disconnect, err, %{s | buffer: buffer}}
+        {:error, Postgrex.Error.exception(postgres: fields), s, buffer}
 
       {:ok, msg, buffer} ->
         s = handle_msg(s, status, msg)
@@ -3169,6 +3180,9 @@ defmodule Postgrex.Protocol do
       {:ok, msg_ready(status: unexpected), buffer} ->
         sync_error(s, unexpected, buffer)
 
+      {:ok, msg_error(fields: fields), buffer} ->
+        {:error, Postgrex.Error.exception(postgres: fields), s, buffer}
+
       {:ok, msg, buffer} ->
         s = handle_msg(s, status, msg)
         recv_strict_ready(s, status, expected, buffer)
@@ -3185,6 +3199,9 @@ defmodule Postgrex.Protocol do
       {:ok, s} ->
         {:error, %{err | connection_id: connection_id}, s}
 
+      {:error, err, s, buffer} ->
+        {:disconnect, err, %{s | buffer: buffer}}
+
       {:disconnect, _, _} = disconnect ->
         if err.postgres.severity in ["FATAL", "PANIC"] do
           {:disconnect, %{err | connection_id: connection_id}, %{s | buffer: buffer}}
@@ -3197,6 +3214,7 @@ defmodule Postgrex.Protocol do
   defp error_ready(s, status, err, buffer) do
     case recv_ready(s, status, buffer) do
       {:ok, s} -> {:error, err, s}
+      {:error, err, s, buffer} -> {:disconnect, err, %{s | buffer: buffer}}
       {:disconnect, _, _} = disconnect -> disconnect
     end
   end

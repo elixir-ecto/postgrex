@@ -56,6 +56,16 @@ defmodule TransactionTest do
   end
 
   @tag mode: :transaction
+  test "connection works after failure during implicit commit", context do
+    assert [[connection_id]] = query("SELECT pg_backend_pid()", [])
+
+    assert %Postgrex.Error{postgres: %{code: :unique_violation}} =
+             query("insert into deferred_uniques values (1), (1);", [])
+
+    assert [[^connection_id]] = query("SELECT pg_backend_pid()", [])
+  end
+
+  @tag mode: :transaction
   test "query begin returns error", context do
     Process.flag(:trap_exit, true)
 
