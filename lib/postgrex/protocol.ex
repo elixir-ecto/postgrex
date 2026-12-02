@@ -645,9 +645,12 @@ defmodule Postgrex.Protocol do
   def handle_begin(opts, %{postgres: postgres} = s) do
     case Keyword.get(opts, :mode, :transaction) do
       :transaction when postgres == :idle ->
-        statement = "BEGIN"
-        result = handle_transaction(statement, opts, s)
-        handle_disconnect_retry(result)
+        with {:ok, statement} <- build_begin_statement(opts, s),
+             {:ok, set_local} <- build_set_local(opts, s) do
+          statement
+          |> handle_begin_transaction(set_local, opts, s)
+          |> handle_disconnect_retry()
+        end
 
       :savepoint when postgres == :transaction ->
         statement = "SAVEPOINT postgrex_savepoint"
@@ -3075,6 +3078,77 @@ defmodule Postgrex.Protocol do
 
   ## transaction
 
+  defp build_begin_statement(opts, %{buffer: buffer} = s) do
+    case Keyword.get(opts, :isolation) do
+      nil -> {:ok, "BEGIN"}
+      :read_committed -> {:ok, "BEGIN ISOLATION LEVEL READ COMMITTED"}
+      :repeatable_read -> {:ok, "BEGIN ISOLATION LEVEL REPEATABLE READ"}
+      :serializable -> {:ok, "BEGIN ISOLATION LEVEL SERIALIZABLE"}
+      :read_uncommitted -> {:ok, "BEGIN ISOLATION LEVEL READ UNCOMMITTED"}
+      other -> disconnect(s, Postgrex.Error.exception(message: invalid_isolation(other)), buffer)
+    end
+  end
+
+  defp invalid_isolation(other) do
+    "`:isolation` must be one of :read_committed, :repeatable_read, :serializable or " <>
+      ":read_uncommitted, got: #{inspect(other)}"
+  end
+
+  # Names and values are sent as bound parameters, never interpolated into the SQL.
+  defp build_set_local(opts, %{buffer: buffer} = s) do
+    settings = Keyword.get(opts, :set_local, [])
+
+    if is_list(settings) and
+         Enum.all?(settings, &match?({k, v} when is_binary(k) and is_binary(v), &1)) do
+      {:ok, settings}
+    else
+      message = "`:set_local` must be a list of {name, value} binaries, got: #{inspect(settings)}"
+      disconnect(s, Postgrex.Error.exception(message: message), buffer)
+    end
+  end
+
+  defp handle_begin_transaction(statement, [], opts, s),
+    do: handle_transaction(statement, opts, s)
+
+  # BEGIN and one `SELECT pg_catalog.set_config($1, $2, true), ...` go out in a single write
+  # behind one Sync, so the transaction is opened and scoped in one round trip. Qualified, so a
+  # `set_config` earlier on the search_path cannot stand in for the built-in.
+  defp handle_begin_transaction(statement, settings, opts, %{buffer: buffer} = s) do
+    status = new_status(opts, mode: :transaction)
+
+    calls =
+      settings
+      |> Enum.with_index()
+      |> Enum.map_join(", ", fn {_, i} ->
+        "pg_catalog.set_config($#{2 * i + 1}, $#{2 * i + 2}, true)"
+      end)
+
+    params =
+      for {name, value} <- settings, text <- [name, value], do: [<<byte_size(text)::32>>, text]
+
+    msgs = [
+      msg_parse(name: "", statement: statement, type_oids: []),
+      msg_bind(name_port: "", name_stat: "", param_formats: [], params: [], result_formats: []),
+      msg_execute(name_port: "", max_rows: 0),
+      msg_parse(name: "", statement: "SELECT " <> calls, type_oids: []),
+      msg_bind(
+        name_port: "",
+        name_stat: "",
+        param_formats: [:text],
+        params: params,
+        result_formats: []
+      ),
+      msg_execute(name_port: "", max_rows: 0),
+      msg_sync()
+    ]
+
+    with :ok <- msg_send(%{s | buffer: nil}, msgs, buffer),
+         {:ok, result, s} <- recv_transaction(s, status, buffer) do
+      # The SELECT's tag is folded away so callers see the `:begin` they expect.
+      {:ok, %{result | command: :begin}, s}
+    end
+  end
+
   defp build_commit_statement(opts, %{buffer: buffer} = s) do
     case Keyword.get(opts, :commit_comment) do
       comment when is_binary(comment) ->
@@ -3116,6 +3190,16 @@ defmodule Postgrex.Protocol do
       {:ok, msg_ready(status: postgres), buffer} ->
         {result, s} = done(%{s | postgres: postgres, buffer: buffer}, Enum.reverse(tags))
         {:ok, result, s}
+
+      # Only the extended-protocol BEGIN with `:set_local` sends these; its set_config row is unused.
+      {:ok, msg_parse_complete(), buffer} ->
+        recv_transaction(s, status, tags, buffer)
+
+      {:ok, msg_bind_complete(), buffer} ->
+        recv_transaction(s, status, tags, buffer)
+
+      {:ok, msg_data_row(), buffer} ->
+        recv_transaction(s, status, tags, buffer)
 
       {:ok, msg, buffer} ->
         s = handle_msg(s, status, msg)
