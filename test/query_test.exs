@@ -54,7 +54,7 @@ defmodule QueryTest do
     assert [[Decimal.new("123456789123456789123456789")]] ==
              query("SELECT 123456789123456789123456789::numeric", [])
 
-    assert [[Decimal.new("123456789123456789123456789.123456789")]] ==
+    assert [[Decimal.new("123456789123456789123456789.123456789", max_digits: :infinity)]] ==
              query("SELECT 123456789123456789123456789.123456789", [])
 
     assert [[Decimal.new("1.1234500000")]] == query("SELECT 1.1234500000", [])
@@ -1014,7 +1014,7 @@ defmodule QueryTest do
     ]
 
     Enum.each(nums, fn num ->
-      dec = Decimal.new(num)
+      dec = Decimal.new(num, max_digits: :infinity)
       assert [[dec]] == query("SELECT $1::numeric", [dec])
     end)
   end
@@ -1022,10 +1022,10 @@ defmodule QueryTest do
   test "encode enforces bounds on numeric", context do
     # the digit count, weight and scale headers must each fit an int16
     assert %DBConnection.EncodeError{} =
-             catch_error(query("SELECT $1::numeric", [Decimal.new("1E140000")]))
+             catch_error(query("SELECT $1::numeric", [Decimal.new(1, 1, 140_000)]))
 
     assert %DBConnection.EncodeError{} =
-             catch_error(query("SELECT $1::numeric", [Decimal.new("1E-140000")]))
+             catch_error(query("SELECT $1::numeric", [Decimal.new(1, 1, -140_000)]))
   end
 
   test "encode integers and floats as numeric", context do

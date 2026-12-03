@@ -30,8 +30,7 @@ defmodule Postgrex.Extensions.Numeric do
 
   ## Helpers
 
-  # TODO: remove qNaN and sNaN when we depend on Decimal 2.0
-  def encode_numeric(%Decimal{coef: coef}) when coef in [:NaN, :qNaN, :sNaN] do
+  def encode_numeric(%Decimal{coef: :NaN}) do
     <<0::int16(), 0::int16(), 0xC000::uint16(), 0::int16()>>
   end
 
