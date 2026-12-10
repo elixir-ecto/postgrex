@@ -209,6 +209,45 @@ defmodule LoginTest do
            end) =~ "channel binding is required"
   end
 
+  test "scram rejects non-positive iteration counts from server", context do
+    for invalid_iter <- ["0", "-1", "abc"] do
+      {:ok, listen} = :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true])
+      {:ok, {_, port}} = :inet.sockname(listen)
+
+      server =
+        Task.async(fn ->
+          {:ok, sock} = :gen_tcp.accept(listen)
+          {:ok, _startup} = recv_pg_message(sock, :startup)
+
+          sasl = "SCRAM-SHA-256\0\0"
+          :ok = :gen_tcp.send(sock, <<?R, byte_size(sasl) + 8::32, 10::32, sasl::binary>>)
+
+          {:ok, first} = recv_pg_message(sock, :tagged)
+          [_, client_nonce] = String.split(first, "n=,r=", parts: 2)
+          cont = "r=#{client_nonce}server,s=c2FsdA==,i=#{invalid_iter}"
+          :ok = :gen_tcp.send(sock, <<?R, byte_size(cont) + 8::32, 11::32, cont::binary>>)
+          {:ok, <<?X, 4::32>>} = :gen_tcp.recv(sock, 5, 1_000)
+          :gen_tcp.close(sock)
+          :gen_tcp.close(listen)
+        end)
+
+      error_log =
+        capture_log(fn ->
+          opts = [
+            hostname: "localhost",
+            port: port,
+            username: "postgrex_scram_pw",
+            password: "postgrex_scram_pw"
+          ]
+
+          assert_start_and_killed(opts ++ context[:options])
+        end)
+
+      assert error_log =~ "invalid SCRAM iteration count"
+      Task.await(server)
+    end
+  end
+
   # gen_statem reports (raised in connect/2) are only captured on Elixir v1.17+,
   # and a bug crashes the Logger on v1.17.0/v1.17.1.
   if Version.match?(System.version(), ">= 1.17.2") do
@@ -480,6 +519,34 @@ defmodule LoginTest do
     case P.start_link(opts) do
       {:ok, pid} -> assert_receive {:EXIT, ^pid, :killed}, 5_000
       {:error, :killed} -> :ok
+    end
+  end
+
+  defp recv_pg_message(sock, :startup) do
+    {:ok, <<len::32>>} = recv_exact(sock, 4, <<>>)
+    {:ok, body} = recv_exact(sock, len - 4, <<>>)
+    {:ok, body}
+  end
+
+  defp recv_pg_message(sock, :tagged) do
+    {:ok, <<_type, len::32>>} = recv_exact(sock, 5, <<>>)
+    {:ok, body} = recv_exact(sock, len - 4, <<>>)
+    {:ok, body}
+  end
+
+  defp recv_exact(_sock, 0, acc), do: {:ok, acc}
+
+  defp recv_exact(sock, remaining, acc) do
+    case :gen_tcp.recv(sock, remaining, 1_000) do
+      {:ok, data} ->
+        if byte_size(data) == remaining do
+          {:ok, acc <> data}
+        else
+          recv_exact(sock, remaining - byte_size(data), acc <> data)
+        end
+
+      error ->
+        error
     end
   end
 

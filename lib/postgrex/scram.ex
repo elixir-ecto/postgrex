@@ -59,31 +59,49 @@ defmodule Postgrex.SCRAM do
     # Extract data from server-first message
     server = parse_server_data(data)
     {:ok, server_s} = Base.decode64(server[?s])
-    server_i = String.to_integer(server[?i])
 
-    # Create and cache client and server keys if they don't already exist
-    pass = Keyword.fetch!(opts, :password)
-    cache_key = create_cache_key(pass, server_s, server_i)
+    case Integer.parse(Map.get(server, ?i, "")) do
+      {server_i, ""} when server_i > 0 ->
+        # Create and cache client and server keys if they don't already exist
+        pass = Keyword.fetch!(opts, :password)
+        cache_key = create_cache_key(pass, server_s, server_i)
 
-    {client_key, _server_key} =
-      SCRAM.LockedCache.run(cache_key, fn ->
-        calculate_client_server_keys(pass, server_s, server_i)
-      end)
+        {client_key, _server_key} =
+          SCRAM.LockedCache.run(cache_key, fn ->
+            calculate_client_server_keys(pass, server_s, server_i)
+          end)
 
-    # Construct client signature and proof
-    cbind_input = Base.encode64(IO.iodata_to_binary([gs2_header, cbind_data]))
-    message_without_proof = ["c=", cbind_input, ",r=", server[?r]]
-    client_nonce = binary_part(server[?r], 0, @nonce_length)
-    message = ["n=,r=", client_nonce, ",r=", server[?r], ",s=", server[?s], ",i=", server[?i], ?,]
-    auth_message = IO.iodata_to_binary([message | message_without_proof])
+        # Construct client signature and proof
+        cbind_input = Base.encode64(IO.iodata_to_binary([gs2_header, cbind_data]))
+        message_without_proof = ["c=", cbind_input, ",r=", server[?r]]
+        client_nonce = binary_part(server[?r], 0, @nonce_length)
 
-    client_sig = hmac(:sha256, :crypto.hash(:sha256, client_key), auth_message)
-    proof = Base.encode64(:crypto.exor(client_key, client_sig))
+        message = [
+          "n=,r=",
+          client_nonce,
+          ",r=",
+          server[?r],
+          ",s=",
+          server[?s],
+          ",i=",
+          server[?i],
+          ?,
+        ]
 
-    # Store data needed to verify the server signature
-    scram_state = %{salt: server_s, iterations: server_i, auth_message: auth_message}
+        auth_message = IO.iodata_to_binary([message | message_without_proof])
 
-    {[message_without_proof, ",p=", proof], scram_state}
+        client_sig = hmac(:sha256, :crypto.hash(:sha256, client_key), auth_message)
+        proof = Base.encode64(:crypto.exor(client_key, client_sig))
+
+        # Store data needed to verify the server signature
+        scram_state = %{salt: server_s, iterations: server_i, auth_message: auth_message}
+
+        {:ok, [message_without_proof, ",p=", proof], scram_state}
+
+      _ ->
+        {:error,
+         %Postgrex.Error{message: "invalid SCRAM iteration count: #{inspect(server[?i])}"}}
+    end
   end
 
   def verify_server(data, scram_state, opts) do
