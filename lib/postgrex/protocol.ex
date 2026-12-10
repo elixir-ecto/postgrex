@@ -1028,9 +1028,14 @@ defmodule Postgrex.Protocol do
   end
 
   defp auth_cont(s, %{opts: opts} = status, data, buffer) do
-    {client_final_msg, scram_state} = Postgrex.SCRAM.client_final(data, s.scram_cb, opts)
-    s = %{s | scram: scram_state}
-    auth_send(s, msg_password(pass: client_final_msg), status, buffer)
+    case Postgrex.SCRAM.client_final(data, s.scram_cb, opts) do
+      {:ok, {client_final_msg, scram_state}} ->
+        s = %{s | scram: scram_state}
+        auth_send(s, msg_password(pass: client_final_msg), status, buffer)
+
+      {:error, e} ->
+        {:disconnect, e, s}
+    end
   end
 
   defp auth_fin(s, %{opts: opts} = status, data, buffer) do
