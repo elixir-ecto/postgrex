@@ -51,7 +51,14 @@ defmodule Postgrex.Protocol do
           transactions: :strict | :naive,
           buffer: nil | binary | :active_once,
           disconnect_on_error_codes: [atom()],
-          scram: %{atom => binary}
+          scram:
+            nil
+            | %{
+                salt: binary,
+                iterations: pos_integer,
+                auth_message: binary,
+                verified: boolean
+              }
         }
 
   @type notify :: (binary, binary -> any)
@@ -957,8 +964,7 @@ defmodule Postgrex.Protocol do
       {:ok, msg_auth(type: :ok), buffer} ->
         # When channel binding is required, the server must not be able to
         # finish authentication without it.
-        if status.channel_binding == :require and
-             not match?({"SCRAM-SHA-256-PLUS", _, _}, s.scram_cb) do
+        if status.channel_binding == :require and not channel_bound?(s) do
           disconnect(
             s,
             %Postgrex.Error{message: "channel binding is required but the server did not use it"},
@@ -1019,7 +1025,7 @@ defmodule Postgrex.Protocol do
   defp auth_sasl(s, %{channel_binding: channel_binding} = status, mechanisms, buffer) do
     case Postgrex.SCRAM.negotiate_channel_binding(mechanisms, s.sock, channel_binding) do
       {:ok, cb} ->
-        s = %{s | scram_cb: cb}
+        s = %{s | scram_cb: cb, scram: nil}
         auth_send(s, msg_password(pass: Postgrex.SCRAM.client_first(cb)), status, buffer)
 
       {:error, error} ->
@@ -1040,10 +1046,15 @@ defmodule Postgrex.Protocol do
 
   defp auth_fin(s, %{opts: opts} = status, data, buffer) do
     case Postgrex.SCRAM.verify_server(data, s.scram, opts) do
-      :ok -> auth_recv(s, status, buffer)
+      :ok -> auth_recv(%{s | scram: %{s.scram | verified: true}}, status, buffer)
       {:error, e} -> {:disconnect, e, s}
     end
   end
+
+  defp channel_bound?(%{scram_cb: {"SCRAM-SHA-256-PLUS", _, _}, scram: %{verified: true}}),
+    do: true
+
+  defp channel_bound?(_s), do: false
 
   defp auth_send(s, msg, status, buffer) do
     case msg_send(s, msg, buffer) do

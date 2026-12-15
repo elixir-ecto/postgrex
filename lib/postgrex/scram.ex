@@ -89,7 +89,12 @@ defmodule Postgrex.SCRAM do
     proof = Base.encode64(:crypto.exor(client_key, client_sig))
 
     # Store data needed to verify the server signature
-    scram_state = %{salt: server_s, iterations: server_i, auth_message: auth_message}
+    scram_state = %{
+      salt: server_s,
+      iterations: server_i,
+      auth_message: auth_message,
+      verified: false
+    }
 
     {[message_without_proof, ",p=", proof], scram_state}
   end

@@ -185,6 +185,58 @@ defmodule LoginTest do
     assert {:ok, %Postgrex.Result{}} = P.query(pid, "SELECT 123", [])
   end
 
+  test "channel binding required refuses AuthenticationOk without SASLFinal", context do
+    cert_opts = [key: {:namedCurve, :secp256r1}, digest: :sha256]
+
+    %{server_config: server_config} =
+      :public_key.pkix_test_data(%{
+        server_chain: %{root: cert_opts, intermediates: [], peer: cert_opts},
+        client_chain: %{root: cert_opts, intermediates: [], peer: cert_opts}
+      })
+
+    ssl_opts = [active: false, mode: :binary, alpn_preferred_protocols: ["postgresql"]]
+    {:ok, listen} = :ssl.listen(0, ssl_opts ++ server_config)
+    {:ok, {_, port}} = :ssl.sockname(listen)
+
+    auth_msg = fn type, data -> [?R, <<byte_size(data) + 8::32, type::32>>, data] end
+
+    # A server that starts a SCRAM-SHA-256-PLUS exchange but sends
+    # AuthenticationOk without sending AuthenticationSASLFinal first.
+    server =
+      Task.async(fn ->
+        {:ok, sock} = :ssl.transport_accept(listen)
+        {:ok, sock} = :ssl.handshake(sock)
+
+        {:ok, _startup} = :ssl.recv(sock, 0)
+        :ok = :ssl.send(sock, auth_msg.(10, "SCRAM-SHA-256-PLUS\0SCRAM-SHA-256\0\0"))
+
+        {:ok, client_first} = :ssl.recv(sock, 0)
+        [_, client_nonce] = :binary.split(client_first, ",r=")
+        server_first = "r=#{client_nonce}server,s=#{Base.encode64("salt")},i=4096"
+        :ok = :ssl.send(sock, auth_msg.(11, server_first))
+
+        {:ok, _client_final} = :ssl.recv(sock, 0)
+        :ok = :ssl.send(sock, auth_msg.(0, ""))
+        :ssl.recv(sock, 0)
+      end)
+
+    opts = [
+      hostname: "localhost",
+      port: port,
+      username: "postgres",
+      password: "postgres",
+      ssl: [verify: :verify_none],
+      ssl_negotiation: :direct,
+      channel_binding: :require
+    ]
+
+    assert capture_log(fn ->
+             assert_start_and_killed(opts ++ context[:options])
+           end) =~ "channel binding is required but the server did not use it"
+
+    Task.await(server)
+  end
+
   test "channel binding required refuses cleartext authentication downgrade", context do
     assert capture_log(fn ->
              opts = [
