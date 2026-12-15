@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.23.1 (2026-12-15)
+
+* Bug fixes
+  * Enforce require channel binding (CVE-2026-151446)
+  * Reject SCRAM iteration counts below 1
+  * Keep the connection on errors at sync
+
 ## v0.23.0 (2026-11-22)
 
 * Enhancements
