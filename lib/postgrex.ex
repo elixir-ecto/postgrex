@@ -59,6 +59,8 @@ defmodule Postgrex do
 
   @type option ::
           {:mode, :transaction | :savepoint}
+          | {:isolation, :read_committed | :repeatable_read | :serializable | :read_uncommitted}
+          | {:set_local, [{String.t(), String.t()}]}
           | DBConnection.option()
 
   @type execute_option ::
@@ -615,12 +617,35 @@ defmodule Postgrex do
     transaction, otherwise set to `:transaction` (default: `:transaction`);
     * `:commit_comment` - When a binary string is provided, prepends the text as
     a comment attached to the `COMMIT` statement issued to close the transaction (default: `nil`);
+    * `:isolation` - See "Transaction setup" below;
+    * `:set_local` - See "Transaction setup" below;
 
   The `:timeout` is for the duration of the transaction and all nested
   transactions and requests. This timeout overrides timeouts set by internal
   transactions and requests. The `:mode` will be used for all requests inside
   the transaction function. The `:commit_comment` can be helpful in distinguishing
   between transactions in query performance monitoring tools.
+
+  ## Transaction setup
+
+    * `:isolation` opens the transaction at the given isolation level, one of
+    `:read_committed`, `:repeatable_read`, `:serializable` or `:read_uncommitted`
+    (default: the server's `default_transaction_isolation`). Postgres runs
+    `:read_uncommitted` as read committed.
+    * `:set_local` is a list of `{name, value}` binaries applied with
+    `pg_catalog.set_config(name, value, true)` as the transaction opens, in the same round
+    trip as `BEGIN`. Names and values are sent as bound parameters. Like
+    `SET LOCAL`, each setting reverts when the transaction ends (default: `[]`).
+
+  Both apply only when a transaction is opened from idle. A nested
+  `transaction/3` call, which runs inside the outer transaction, and `mode: :savepoint`
+  ignore them. If a `:set_local` setting fails, the connection disconnects, as it
+  does for any failed `BEGIN`.
+
+      Postgrex.transaction(pid, fn conn -> ... end,
+        isolation: :repeatable_read,
+        set_local: [{"app.tenant", tenant}]
+      )
 
   ## Example
 
