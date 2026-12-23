@@ -3489,12 +3489,22 @@ defmodule Postgrex.Protocol do
   end
 
   defp rows_recv(%{types: types} = s, result_types, rows, buffer) do
-    case Types.decode_rows(buffer, result_types, rows, types) do
+    result =
+      try do
+        Types.decode_rows(buffer, result_types, rows, types)
+      catch
+        {:postgrex_composite_type_mismatch, err} -> {:error, err}
+      end
+
+    case result do
       {:ok, rows, buffer} ->
         rows_msg(s, rows, buffer)
 
       {:more, buffer, rows, more} ->
         rows_recv(s, result_types, rows, buffer, more)
+
+      {:error, err} ->
+        disconnect(s, err, buffer)
     end
   end
 

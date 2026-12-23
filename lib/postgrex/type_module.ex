@@ -558,6 +558,17 @@ defmodule Postgrex.TypeModule do
         :erlang.make_tuple(n, @null, acc)
       end
 
+      defp decode_tuple(_data, oids, _types, _n, _acc) when is_list(oids) do
+        err =
+          Postgrex.Error.exception(
+            message:
+              "received a composite type with an unexpected definition. " <>
+                "This can happen when the database schema changes while a connection is open"
+          )
+
+        throw({:postgrex_composite_type_mismatch, err})
+      end
+
       defp decode_tuple(
              <<oid::int32(), unquote(rest)::binary>>,
              rem,

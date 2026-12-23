@@ -353,6 +353,52 @@ defmodule AlterTest do
     assert [[42]] = query("SELECT 42", [])
   end
 
+  test "changed composite field type reports stale type information", context do
+    assert [[backend]] = query("SELECT pg_backend_pid()", [])
+    assert :ok = query("CREATE TYPE missing_comp AS (a int, b text)", [])
+    assert [[{1, "two"}]] = query("SELECT '(1,two)'::missing_comp", [])
+    assert :ok = query("ALTER TYPE missing_comp ALTER ATTRIBUTE b TYPE int", [])
+
+    assert %Postgrex.Error{message: message, connection_id: ^backend} =
+             query("SELECT repeat('x', 1000000), '(1,2)'::missing_comp", [])
+
+    assert message =~ "composite type with an unexpected definition"
+    assert message =~ "database schema changes"
+
+    assert [[new_backend, 42]] = query("SELECT pg_backend_pid(), 42", [])
+    refute new_backend == backend
+  end
+
+  test "added composite field reports stale type information", context do
+    assert :ok = query("CREATE TYPE missing_comp AS (a int)", [])
+    assert [[{1}]] = query("SELECT '(1)'::missing_comp", [])
+    assert :ok = query("ALTER TYPE missing_comp ADD ATTRIBUTE b text", [])
+
+    assert %Postgrex.Error{message: message} = query("SELECT '(1,two)'::missing_comp", [])
+    assert message =~ "composite type with an unexpected definition"
+    assert message =~ "database schema changes"
+
+    assert [[42]] = query("SELECT 42", [])
+  end
+
+  test "dropped composite field reports stale type information", context do
+    assert :ok = query("CREATE TYPE missing_comp AS (a int, b text)", [])
+    assert [[{1, "two"}]] = query("SELECT '(1,two)'::missing_comp", [])
+    assert :ok = query("ALTER TYPE missing_comp DROP ATTRIBUTE b", [])
+
+    assert %Postgrex.Error{message: message} = query("SELECT '(1)'::missing_comp", [])
+    assert message =~ "composite type with an unexpected definition"
+    assert message =~ "database schema changes"
+
+    assert [[42]] = query("SELECT 42", [])
+  end
+
+  test "composite fields dropped before loading are decoded", context do
+    assert :ok = query("CREATE TYPE missing_comp AS (a int, b text, c int)", [])
+    assert :ok = query("ALTER TYPE missing_comp DROP ATTRIBUTE b", [])
+    assert [[{1, 3}]] = query("SELECT '(1,3)'::missing_comp", [])
+  end
+
   test "new oid is bootstrapped", context do
     assert :ok = query("CREATE TYPE missing_comp AS (a int, b int)", [])
     assert :ok = query("CREATE TABLE missing_comp_table (a missing_comp)", [])
