@@ -32,7 +32,8 @@ defmodule Postgrex.Query do
           result_oids: [Postgrex.Types.oid()] | nil,
           result_formats: [:binary | :text] | nil,
           result_types: [Postgrex.Types.type()] | nil,
-          types: Postgrex.Types.state() | nil
+          types: Postgrex.Types.state() | nil,
+          composite_layouts: [Postgrex.Types.layout()]
         }
 
   defstruct [
@@ -47,8 +48,16 @@ defmodule Postgrex.Query do
     :result_formats,
     :result_types,
     :types,
-    cache: :reference
+    cache: :reference,
+    composite_layouts: []
   ]
+
+  @doc false
+  def stale?(%{composite_layouts: []}), do: false
+
+  def stale?(%{types: types, composite_layouts: layouts}) do
+    not Enum.all?(layouts, &Postgrex.Types.current_layout?(&1, types))
+  end
 end
 
 defimpl DBConnection.Query, for: Postgrex.Query do
@@ -69,6 +78,12 @@ defimpl DBConnection.Query, for: Postgrex.Query do
 
   def encode(query, params, _) do
     %{param_types: param_types, types: types} = query
+
+    # Statement cache hits are checked in the protocol. For explicit queries,
+    # ask DBConnection to reprepare before binding the parameters.
+    if query.cache == :reference and Postgrex.Query.stale?(query) do
+      raise DBConnection.EncodeError, "composite type definition changed"
+    end
 
     case Postgrex.Types.encode_params(params, param_types, types) do
       encoded when is_list(encoded) ->

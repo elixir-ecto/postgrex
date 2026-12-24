@@ -199,6 +199,8 @@ defmodule Postgrex.TypeModule do
         """
       end
 
+      def encode_tuple(tuple, {_oid, oids}, types), do: encode_tuple(tuple, oids, types)
+
       def encode_tuple(tuple, oids, types) do
         encode_tuple(tuple, 1, oids, types, [])
       end
@@ -534,12 +536,15 @@ defmodule Postgrex.TypeModule do
 
     quote generated: true do
       @doc false
-      def decode_tuple(<<rest::binary>>, count, types) when is_integer(count) do
-        decode_tuple(rest, count, types, 0, [])
+      def decode_tuple(<<rest::binary>>, {_oid, oids} = layout, types) do
+        case decode_tuple(rest, oids, types) do
+          :mismatch -> throw({:postgrex_composite_type_mismatch, layout})
+          tuple -> tuple
+        end
       end
 
-      def decode_tuple(<<rest::binary>>, oids, types) do
-        decode_tuple(rest, oids, types, 0, [])
+      def decode_tuple(<<rest::binary>>, oids_or_count, types) do
+        decode_tuple(rest, oids_or_count, types, 0, [])
       end
 
       defp decode_tuple(
@@ -556,6 +561,10 @@ defmodule Postgrex.TypeModule do
 
       defp decode_tuple(<<>>, [], [], n, acc) do
         :erlang.make_tuple(n, @null, acc)
+      end
+
+      defp decode_tuple(_data, oids, _types, _n, _acc) when is_list(oids) do
+        :mismatch
       end
 
       defp decode_tuple(

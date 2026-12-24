@@ -1874,6 +1874,7 @@ defmodule Postgrex.Protocol do
       query
       | ref: make_ref(),
         types: types,
+        composite_layouts: Types.composite_layouts(query.param_types),
         columns: nil,
         result_oids: nil,
         result_formats: [],
@@ -1886,6 +1887,8 @@ defmodule Postgrex.Protocol do
   defp describe_result(%{types: types}, %Query{} = query, result_oids, result_mods, columns) do
     with {:ok, result_info} <- fetch_type_info(result_oids, types) do
       {result_formats, result_types} = Enum.unzip(result_info)
+      params = Types.composite_layouts(query.param_types)
+      composites = Types.composite_layouts(result_types, params)
 
       result_types =
         result_types
@@ -1902,7 +1905,8 @@ defmodule Postgrex.Protocol do
           columns: columns,
           result_oids: result_oids,
           result_formats: result_formats,
-          result_types: result_types
+          result_types: result_types,
+          composite_layouts: composites
       }
 
       {:ok, query}
@@ -3489,12 +3493,32 @@ defmodule Postgrex.Protocol do
   end
 
   defp rows_recv(%{types: types} = s, result_types, rows, buffer) do
-    case Types.decode_rows(buffer, result_types, rows, types) do
+    result =
+      try do
+        Types.decode_rows(buffer, result_types, rows, types)
+      catch
+        {:postgrex_composite_type_mismatch, layout} -> {:mismatch, layout}
+      end
+
+    case result do
       {:ok, rows, buffer} ->
         rows_msg(s, rows, buffer)
 
       {:more, buffer, rows, more} ->
         rows_recv(s, result_types, rows, buffer, more)
+
+      {:mismatch, layout} ->
+        # The statement has already executed. Reload the type on its next use,
+        # without retrying a potentially non-idempotent query.
+        TypeServer.invalidate_composite(types, layout)
+
+        err = %Postgrex.Error{
+          message:
+            "received a composite type with an unexpected definition. " <>
+              "This can happen when the database schema changes while a connection is open"
+        }
+
+        disconnect(s, err, buffer)
     end
   end
 
@@ -3856,7 +3880,7 @@ defmodule Postgrex.Protocol do
     rescue
       ArgumentError -> nil
     else
-      %{statement: ^statement} = query -> query
+      %{statement: ^statement} = query -> unless Query.stale?(query), do: query
       _ -> nil
     end
   end

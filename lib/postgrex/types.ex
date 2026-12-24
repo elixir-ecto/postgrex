@@ -4,6 +4,7 @@ defmodule Postgrex.Types do
   """
 
   alias Postgrex.TypeInfo
+  alias Postgrex.Extensions.Record
   import Postgrex.BinaryUtils
 
   @type_categories %{
@@ -30,7 +31,9 @@ defmodule Postgrex.Types do
   @typedoc """
   Term used to describe type information
   """
-  @opaque type :: module | {module, [oid], [type]} | {module, nil, state}
+  @opaque type ::
+            module | {module, [oid], [type]} | {Record, layout, [type]} | {module, nil, state}
+  @type layout :: {oid, [oid]}
 
   ### BOOTSTRAP TYPES AND EXTENSIONS ###
 
@@ -183,6 +186,46 @@ defmodule Postgrex.Types do
     :ok
   end
 
+  # Arrays, domains and outer records can embed a copy of a named record's
+  # layout. A prepared query can retain those copies after a type reload.
+  @doc false
+  def composite_layouts(types, acc \\ []) do
+    Enum.reduce(types, acc, &collect_layouts/2)
+  end
+
+  defp collect_layouts({Record, {_, _} = layout, types}, acc) do
+    composite_layouts(types, [layout | acc])
+  end
+
+  defp collect_layouts({_, _, types}, acc) when is_list(types), do: composite_layouts(types, acc)
+  defp collect_layouts(_, acc), do: acc
+
+  @doc false
+  def current_layout?({oid, _} = layout, types) do
+    match?({:ok, {:binary, {Record, ^layout, _}}}, fetch(oid, types))
+  end
+
+  @doc false
+  def invalidate_composite({_, table} = types, layout) do
+    # Several connections may report the same mismatch before the first reload.
+    if current_layout?(layout, types) do
+      :ets.foldl(
+        fn
+          {oid, _, {:binary, type}}, :ok when is_tuple(type) ->
+            if layout in collect_layouts(type, []), do: :ets.delete(table, oid)
+            :ok
+
+          _, :ok ->
+            :ok
+        end,
+        :ok,
+        table
+      )
+    end
+
+    :ok
+  end
+
   defp find(%{category: :domain, base_type: base_oid}, formats, module, table) do
     case resolve_domain(base_oid, table) do
       :missing_type ->
@@ -199,11 +242,11 @@ defmodule Postgrex.Types do
         {:binary, {extension, nil, {module, table}}}
 
       {:super_binary, extension, sub_oids} when formats == :any ->
-        super_find(sub_oids, extension, module, table) ||
+        super_find(sub_oids, extension, type_info.oid, module, table) ||
           find(type_info, :text, module, table)
 
       {:super_binary, extension, sub_oids} ->
-        super_find(sub_oids, extension, module, table)
+        super_find(sub_oids, extension, type_info.oid, module, table)
 
       nil ->
         nil
@@ -226,10 +269,12 @@ defmodule Postgrex.Types do
     end
   end
 
-  defp super_find(sub_oids, extension, module, table) do
+  defp super_find(sub_oids, extension, oid, module, table) do
     case sub_find(sub_oids, module, table, []) do
       {:ok, sub_types} ->
-        {:binary, {extension, sub_oids, sub_types}}
+        # Different composite types can have the same list of field OIDs.
+        oids = if extension == Record, do: {oid, sub_oids}, else: sub_oids
+        {:binary, {extension, oids, sub_types}}
 
       nil_or_missing_type ->
         nil_or_missing_type

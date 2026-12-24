@@ -190,6 +190,30 @@ defmodule TypeServerTest do
     assert {:lock, _, ^types} = Task.await(task)
   end
 
+  test "invalidation waits for a reload and only removes the stale composite layout" do
+    server = TM.locate(@types, make_ref())
+    {:lock, ref, types} = TS.fetch(server)
+    int4 = %Postgrex.TypeInfo{oid: 23, type: "int4", send: "int4send", receive: "int4recv"}
+    record = %Postgrex.TypeInfo{oid: 100_001, type: "item", send: "record_send", comp_elems: [23]}
+    other = %{record | oid: 100_002, type: "other"}
+    TS.update(server, ref, [int4, record, other])
+
+    {:lock, ref, ^types} = TS.fetch(server)
+    layout = {record.oid, record.comp_elems}
+    task = Task.async(fn -> TS.invalidate_composite(types, layout) end)
+    assert Task.yield(task, 50) == nil
+    assert {:ok, _} = Postgrex.Types.fetch(record.oid, types)
+    TS.done(server, ref)
+    assert :ok = Task.await(task)
+    assert {:error, nil, @types} = Postgrex.Types.fetch(record.oid, types)
+    assert {:ok, _} = Postgrex.Types.fetch(other.oid, types)
+
+    {:lock, ref, ^types} = TS.fetch(server)
+    TS.update(server, ref, [%{record | comp_elems: [23, 23]}])
+    assert :ok = TS.invalidate_composite(types, layout)
+    assert {:ok, _} = Postgrex.Types.fetch(record.oid, types)
+  end
+
   defmodule PausingTypes do
     def find(type_info, formats) do
       if type_info.type == "int4" do

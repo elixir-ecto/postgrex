@@ -21,11 +21,13 @@ defmodule Postgrex.TypeServer do
   """
   @spec fetch(pid) ::
           {:lock, reference, Postgrex.Types.state()} | :noproc | :error
-  def fetch(server) do
+  def fetch(server), do: call(server, :fetch)
+
+  defp call(server, request) do
     timeout = Application.fetch_env!(:postgrex, :type_server_timeout)
 
     try do
-      GenServer.call(server, :fetch, timeout)
+      GenServer.call(server, request, timeout)
     catch
       # module timed out, pretend it did not exist.
       :exit, {:normal, _} -> :noproc
@@ -52,6 +54,16 @@ defmodule Postgrex.TypeServer do
   @spec done(pid, reference) :: :ok
   def done(server, ref) do
     GenServer.cast(server, {:done, ref})
+  end
+
+  @doc false
+  def invalidate_composite(types, layout) do
+    with {:ok, server} <- Postgrex.Types.owner(types) do
+      call(server, {:invalidate_composite, layout})
+    end
+  catch
+    # The request is still queued. Preserve the original decode error.
+    :exit, {:timeout, _} -> :error
   end
 
   ## Callbacks
@@ -81,6 +93,15 @@ defmodule Postgrex.TypeServer do
   def handle_call({:update, ref, type_infos}, from, %{lock: ref} = state)
       when is_reference(ref) do
     associate(state, type_infos, from)
+  end
+
+  def handle_call({:invalidate_composite, layout}, _from, %{lock: nil} = state) do
+    {:reply, Postgrex.Types.invalidate_composite(state.types, layout), state}
+  end
+
+  def handle_call({:invalidate_composite, _} = request, from, state) do
+    # Let an in-flight type reload finish before evicting its dependencies.
+    {:noreply, %{state | waiting: :queue.in({request, from}, state.waiting)}}
   end
 
   def handle_cast({:done, ref}, %{lock: ref} = state) when is_reference(ref) do
@@ -137,6 +158,10 @@ defmodule Postgrex.TypeServer do
 
   defp next(%{types: types, waiting: waiting} = state) do
     case :queue.out(waiting) do
+      {{:value, {{:invalidate_composite, layout}, from}}, waiting} ->
+        GenServer.reply(from, Postgrex.Types.invalidate_composite(types, layout))
+        next(%{state | waiting: waiting})
+
       {{:value, {mref, from}}, waiting} ->
         GenServer.reply(from, {:lock, mref, types})
         {:noreply, %{state | lock: mref, waiting: waiting}}
