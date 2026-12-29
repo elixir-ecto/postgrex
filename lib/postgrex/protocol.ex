@@ -2277,7 +2277,7 @@ defmodule Postgrex.Protocol do
     ]
 
     with :ok <- msg_send(%{s | buffer: nil}, msgs, buffer) |> handle_disconnect_retry(),
-         {:ok, s, buffer} <- recv_bind(s, status, buffer) |> handle_disconnect_retry(),
+         {:ok, s, buffer} <- recv_bind(s, status, buffer),
          {:ok, result, s, buffer} <- recv_execute(s, status, query, buffer),
          {:ok, s, buffer} <- recv_close(s, status, buffer),
          {:ok, s} <- recv_ready(s, status, buffer) do
@@ -2314,7 +2314,7 @@ defmodule Postgrex.Protocol do
     ]
 
     with :ok <- msg_send(%{s | buffer: nil}, msgs, buffer) |> handle_disconnect_retry(),
-         {:ok, s, buffer} <- recv_bind(s, status, buffer) |> handle_disconnect_retry(),
+         {:ok, s, buffer} <- recv_bind(s, status, buffer),
          {:ok, result, s, buffer} <- recv_execute(s, status, query, buffer),
          {:ok, s} <- recv_ready(s, status, buffer) do
       {:ok, query, result, s}
@@ -2375,6 +2375,14 @@ defmodule Postgrex.Protocol do
   end
 
   defp maybe_disconnect(other), do: other
+
+  defp rebind_execute(%{postgres: :idle} = s, %{mode: :transaction} = status, query, params) do
+    # The server may have closed the connection while it was idle. Check it before
+    # sending the execute, as we cannot retry afterwards.
+    with {:ok, s} <- recv_idle(s) |> handle_disconnect_retry() do
+      bind_execute(s, status, query, params)
+    end
+  end
 
   defp rebind_execute(s, %{mode: :transaction} = status, query, params) do
     # using a cached query is same as using it for the first time when don't
@@ -3621,8 +3629,9 @@ defmodule Postgrex.Protocol do
   # This function is used in two ways:
   #
   # * When we know the operation is fully retriable, we invoke it at the top
-  # * When only part is retriable (such as bind in execute or begin in a transaction),
-  #   we invoke it at the specific instructions
+  # * When only part is retriable (such as sending an execute or begin in a transaction),
+  #   we invoke it at the specific instructions. Bind, Execute and Sync are sent
+  #   together, so a query may have run even if we never receive its BindComplete
   defp handle_disconnect_retry({:disconnect, %{reason: :closed} = err, s}),
     do: {:disconnect_and_retry, err, s}
 
@@ -3699,6 +3708,17 @@ defmodule Postgrex.Protocol do
         {:ok, %{s | buffer: <<>>}}
     end
   end
+
+  # Unlike :ssl, :gen_tcp only notices that the server closed the connection on recv
+  defp recv_idle(%{sock: {:gen_tcp, sock}, buffer: buffer} = s) do
+    case :gen_tcp.recv(sock, 0, 0) do
+      {:ok, data} -> {:ok, %{s | buffer: buffer <> data}}
+      {:error, :timeout} -> {:ok, s}
+      {:error, reason} -> disconnect(s, :tcp, "recv (idle)", reason, buffer)
+    end
+  end
+
+  defp recv_idle(s), do: {:ok, s}
 
   ## Fake [active: once] if buffer not empty
   defp activate(s, <<>>) do
