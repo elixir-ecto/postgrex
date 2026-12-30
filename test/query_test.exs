@@ -2356,6 +2356,40 @@ defmodule QueryTest do
     assert {:ok, _, _} = P.execute(pid, query, [])
   end
 
+  test "disconnect_and_retry on executing a prepared statement after the server disconnects",
+       context do
+    opts = [database: "postgrex_test", backoff_min: 1, backoff_max: 1]
+    {:ok, pid} = P.start_link(opts)
+    :ok = query("CREATE TABLE idle_executions (a int)", [])
+    {:ok, query} = P.prepare(pid, "insert", "INSERT INTO idle_executions VALUES (1)")
+
+    # As if the server closed its side: recv returns closed, but send still succeeds
+    sock = DBConnection.run(pid, &get_socket/1)
+    :ok = :gen_tcp.shutdown(sock, :read)
+
+    assert {:ok, _, _} = P.execute(pid, query, [])
+    assert [[1]] = query("SELECT a FROM idle_executions", [])
+  end
+
+  @tag :capture_log
+  test "does not retry an execution once it has been sent", context do
+    :ok = query("CREATE TABLE sent_executions (a text)", [])
+
+    {:ok, listen} = :gen_tcp.listen(0, [:binary, active: false, ip: {127, 0, 0, 1}])
+    {:ok, port} = :inet.port(listen)
+    start_supervised!({Task, fn -> drop_execute_replies(listen) end})
+
+    {:ok, pid} = P.start_link(database: "postgrex_test", hostname: "127.0.0.1", port: port)
+    {:ok, prepared} = P.prepare(pid, "insert", "INSERT INTO sent_executions VALUES ('prepared')")
+
+    assert {:error, %DBConnection.ConnectionError{}} = P.execute(pid, prepared, [])
+
+    assert {:error, %DBConnection.ConnectionError{}} =
+             P.query(pid, "INSERT INTO sent_executions VALUES ('unnamed')", [])
+
+    assert [["prepared"], ["unnamed"]] = query("SELECT a FROM sent_executions ORDER BY a", [])
+  end
+
   test "query with query_type: text", context do
     {:ok, %{rows: result}} =
       P.query(context[:pid], "SELECT * FROM UNNEST(ARRAY[1, 2], ARRAY[3, 4])", [],
@@ -2385,6 +2419,41 @@ defmodule QueryTest do
 
     assert_raise Postgrex.Error, fn ->
       P.query!(context[:pid], "SELEC;", [], query_type: :text)
+    end
+  end
+
+  # Relays connections to PostgreSQL, but closes them when the reply to an
+  # execute arrives. PostgreSQL sends that reply after the implicit commit.
+  defp drop_execute_replies(listen) do
+    host = System.get_env("PGHOST", "localhost") |> String.to_charlist()
+    port = System.get_env("PGPORT", "5432") |> String.to_integer()
+
+    {:ok, client} = :gen_tcp.accept(listen)
+    {:ok, server} = :gen_tcp.connect(host, port, [:binary, active: true])
+    :ok = :inet.setopts(client, active: true)
+
+    relay(client, server)
+    :gen_tcp.close(client)
+    :gen_tcp.close(server)
+    drop_execute_replies(listen)
+  end
+
+  defp relay(client, server) do
+    receive do
+      {:tcp, ^client, <<?B, _::binary>> = bind_execute_sync} ->
+        :ok = :gen_tcp.send(server, bind_execute_sync)
+        assert_receive {:tcp, ^server, _reply}, 5000
+
+      {:tcp, ^client, data} ->
+        :ok = :gen_tcp.send(server, data)
+        relay(client, server)
+
+      {:tcp, ^server, data} ->
+        :ok = :gen_tcp.send(client, data)
+        relay(client, server)
+
+      {:tcp_closed, socket} when socket in [client, server] ->
+        :ok
     end
   end
 
