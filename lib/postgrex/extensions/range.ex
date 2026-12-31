@@ -61,7 +61,19 @@ defmodule Postgrex.Extensions.Range do
     [<<1::int32(), @range_empty>>]
   end
 
-  def encode(%{lower_inclusive: lower_inc, upper_inclusive: upper_inc}, lower, upper) do
+  def encode(
+        %{lower_inclusive: lower_inc, upper_inclusive: upper_inc} = range,
+        lower,
+        upper
+      ) do
+    # Only :unbound may stand in for a bound here (:empty is handled by the
+    # clause above when both bounds are :empty). Any other atom, such as the
+    # nil default of %Postgrex.Range{} or a lone :empty, used to be silently
+    # encoded as an unbound side.
+    for bound <- [lower, upper], is_atom(bound) and bound != :unbound do
+      raise DBConnection.EncodeError, Postgrex.Utils.encode_msg(range, Postgrex.Range)
+    end
+
     flags = 0
 
     {flags, data} =

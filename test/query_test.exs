@@ -1475,6 +1475,17 @@ defmodule QueryTest do
              ])
   end
 
+  test "encode range with invalid bounds", context do
+    for range <- [
+          %Postgrex.Range{},
+          %Postgrex.Range{lower: :empty, upper: 5},
+          %Postgrex.Range{lower: 1, upper: :empty}
+        ] do
+      assert %DBConnection.EncodeError{} =
+               catch_error(query("SELECT $1::int4range", [range]))
+    end
+  end
+
   @tag min_pg_version: "9.2"
   test "encode range over composite type", context do
     [[%Postgrex.Range{lower: {1, 0, 0}, upper: {2, 0, 0}}]] =
